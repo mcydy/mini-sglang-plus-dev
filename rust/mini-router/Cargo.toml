@@ -1,0 +1,15 @@
+[package]
+name = "mini-router"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies] 
+axum = "0.8.9" 
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+tokio = { version = "1", features = ["full"] }
+time = { version = "0.3", features = ["macros", "formatting"] }
+reqwest = { version = "0.12", features = ["stream"] }
+tower-http = { version = "0.7.1", features = ["trace"] } # cargo add tower-http --features trace
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt", "time"] }
