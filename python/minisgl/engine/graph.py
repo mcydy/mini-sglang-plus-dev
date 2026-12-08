@@ -147,6 +147,10 @@ class GraphRunner:
         logger.info_rank0(f"Free GPU memory after capturing CUDA graphs: {mem_GB(free_memory)}")
 
     def can_use_cuda_graph(self, batch: Batch) -> bool:
+        # spec 新增：目前spec先不走cuda graph
+        if bool(getattr(batch, "is_spec_verify", False)):
+            return False
+        # end
         return batch.is_decode and batch.size <= self.max_graph_bs
 
     def replay(self, batch: Batch) -> torch.Tensor:

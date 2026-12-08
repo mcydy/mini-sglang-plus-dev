@@ -237,7 +237,100 @@ class Engine:
 
         return min_free_memory, max_free_memory
 
-    def forward_batch(self, batch: Batch, args: BatchSamplingArgs) -> ForwardOutput:
+    # spec 新增 前向验证
+    def _forward_spec_verify(self, batch: Batch, logits, spec_meta: dict) -> ForwardOutput:
+        """VERIFY 分支：一次K+1前向 --> 逐位置argmax判定 --> 仍返回[B]的最后一个token。
+
+          仍返回 [B]：_forward里self.token_pool[output_mapping] = next_tokens_gpu一行都不用改；
+          前面K个token走batch.spec_out由_process_last_data补发。
+        """
+        from minisgl.spec.verifier import verify_greedy
+
+        assert isinstance(spec_meta, dict) and len(spec_meta) > 0, \
+            "进入 verify 分支但 spec_meta 为空"
+
+        B = len(batch.reqs)
+        K = int(spec_meta[batch.reqs[0].uid]["k"])
+        need = B * (K + 1)
+
+        # 注意：确认model.forward() 返回的是[T,V]还是[B,K+1,V]
+        logger.warning_rank0(
+            f"[SPEC][FWD] verify logits shape={tuple(logits.shape)} "
+            f"B={B} K={K} need={need}"
+        )
+
+        if logits.dim() == 2:
+            # 展平布局[total_tokens, V]，取前B*(K+1) 行
+            spec_logits = logits[:need].view(B, K + 1, -1)
+        else:
+            # 已经是[B, K+1, V]
+            spec_logits = logits[:B, : K + 1, :]
+
+        results, last_tokens = [], []
+        for i, req in enumerate(batch.reqs):
+            m = spec_meta.get(req.uid)
+            if m is None:
+                # 整批统一被破坏时的兜底：退化成一次普通decode
+                t = int(spec_logits[i, 0].argmax().item())
+                results.append({
+                    "uid": req.uid, "accepted_len": 0, "rejected_pos": 0,
+                    "kv_commit_end": None, "emitted_tokens": [t],
+                })
+                req.complete_one()
+                last_tokens.append(t)
+                continue
+
+            cand = m["input_ids"][1:]                 # K个候选，pad位已填合法token
+            mask = m.get("mask") or [True] * len(cand)
+            r = verify_greedy(spec_logits[i], cand, mask)
+            emitted = [int(x) for x in r.emitted_tokens]
+
+            #  注意：硬约束，拒绝时emitted_len = accepted_len + 1；
+            #  全接受时emitted_len = K + 1
+            if r.rejected_pos is not None:
+                assert len(emitted) == r.accepted_len + 1, (
+                    f"reject emitted_len={len(emitted)} != "
+                    f"accepted_len+1={r.accepted_len + 1}"
+                )
+            else:
+                assert len(emitted) == len(cand) + 1
+
+            results.append({
+                "uid": req.uid,
+                "accepted_len": r.accepted_len,
+                "rejected_pos": r.rejected_pos,
+                "bonus": r.bonus_token, # 不变：bonus/修正token没有KV，边界不含它
+                "kv_commit_end": m["committed_len"] + r.accepted_len,
+                "emitted_tokens": emitted,
+            })
+
+            # 按emitted_len推进device侧长度。先循环 complete_one
+            for _ in emitted:
+                req.complete_one()
+            last_tokens.append(r.emitted_tokens[-1])   #  [B] 的最后一个 token
+
+            logger.warning_rank0(
+                f"[SPEC][FWD] uid={req.uid} accepted={r.accepted_len}/{len(cand)} "
+                f"rejected@{r.rejected_pos} bonus={r.bonus_token} "
+                f"emitted={r.emitted_tokens} "
+                f"kv_commit_end={results[-1]['kv_commit_end']}"
+            )
+
+        # spec_out挂回batch给_process_last_data；Batch若是__slots__就放engine侧
+        try:
+            batch.spec_out = results
+        except (AttributeError, TypeError):
+            self._spec_out_holder = results
+
+        next_tokens_gpu = torch.tensor(
+            last_tokens, dtype=torch.int32, device=logits.device
+        )
+        next_tokens_cpu = next_tokens_gpu.to("cpu", non_blocking=True)
+        ev = torch.cuda.Event()
+        ev.record(self.stream)
+        return ForwardOutput(next_tokens_gpu, next_tokens_cpu, ev)   # 三元结构不动
+
+    def forward_batch(self, batch: Batch, args: BatchSamplingArgs, spec_meta: dict | None = None) -> ForwardOutput:
         """对一批请求执行前向计算并采样。
 
         流程：
@@ -247,14 +340,27 @@ class Engine:
             4. 对 logits 采样得到下一个 token，并异步拷贝到 CPU
         """
         assert torch.cuda.current_stream() == self.stream
+
+        # spec新增
+        verify = bool(getattr(batch, "is_spec_verify", False))
+
         with self.ctx.forward_batch(batch):
+            # spec 新增
+            if verify:
+                assert not self.graph_runner.can_use_cuda_graph(batch)
+                logits = self.model.forward()          # eager
+                logger.warning_rank0(f"[SPEC][FWD] verify logits shape={tuple(logits.shape)}")
             if self.graph_runner.can_use_cuda_graph(batch):
                 logits = self.graph_runner.replay(batch)
                 logger.debug(f"====cuda graph replay")
             else:
                 logits = self.model.forward()
+                # logger.info(f"====logits={logits}")
 
-
+        # spec 新增 Todo:后续放到_process_last_data处理更合理点，这里会提前GPU结果
+        if verify:
+            return self._forward_spec_verify(batch, logits, spec_meta)
+        # end
         for req in batch.reqs:
             req.complete_one()
 
@@ -263,6 +369,7 @@ class Engine:
         copy_done_event = torch.cuda.Event()
         copy_done_event.record(self.stream)
         return ForwardOutput(next_tokens_gpu, next_tokens_cpu, copy_done_event)
+
 
     def shutdown(self) -> None:
         """关闭引擎：先销毁 CUDA graph，再销毁分布式进程组。"""

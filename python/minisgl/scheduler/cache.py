@@ -79,6 +79,14 @@ class CacheManager:
             self.lock(new_handle)
 
     def check_integrity(self) -> None:
+        # spec 新增
+        leftover = len(getattr(self, "spec_temp", {}))
+        if leftover:
+            raise RuntimeError(
+                f"CacheManager integrity check failed: spec_temp 未清理 {leftover} 个请求，"
+                "说明 _process_last_data 没调用 commit_spec_pages"
+            )
+        # end
         self.prefix_cache.check_integrity()
         cache_pages = self.prefix_cache.size_info.total_size // self.page_size
         if len(self.free_slots) + cache_pages != self.num_pages:
@@ -112,9 +120,18 @@ class CacheManager:
         self.free_slots = self.free_slots[needed_pages:]
         return allocated
 
+    # 将释放的物理页索引重新归还给全局的空闲池
     def _free(self, indices: torch.Tensor) -> None:
         if len(indices) > 0:
             self.free_slots = torch.cat([self.free_slots, indices[:: self.page_size]])
+
+    # 页号映射到物理显存中具体的 Token 位置。
+    # 输入 pages：一个张量，包含了一系列物理页号。如 [10, 25]
+    # 输出：一个展平后的张量，包含这些页中所有 Token 的具体索引。
+    # 比如： page_size = 16，每页16个token，输入页号 [10, 25]：
+    #       页 10 包含 Token 索引：160 到 175（即 10*16 到 10*16+15）
+    #       页 25 包含 Token 索引：400 到 415（即 25*16 到 25*16+15）
+    #       输出就是 [160, 161, ..., 175, 400, 401, ..., 415]
 
     def _page_to_token(self, pages: torch.Tensor) -> torch.Tensor:
         if self.page_size == 1:
@@ -122,7 +139,88 @@ class CacheManager:
         # [X * page_size] -> [X * page_size, ..., X * page_size + page_size - 1]
         offsets = torch.arange(self.page_size, device=self.device, dtype=torch.int32)
         return (pages.unsqueeze(1) + offsets).flatten()
+    # ════════════════════════════════════════════════════════════════════
+    # spec 新增：投机解码VERIFY的KV页生命周期
+    # ════════════════════════════════════════════════════════════════════
+    def allocate_spec_pages(self, req: Req, start_pos: int, count: int) -> torch.Tensor:
+        """为 VERIFY 的 [start_pos, start_pos+count) 正式扣账分配新页并写 page_table。
 
+        为什么不复用 allocate_paged：
+            它按 req.cached_len → req.device_len 算区间，而 verify 时 device_len
+            还没推进（complete_one 在 forward_batch 里才调），Req.extend_len 又是
+            只读 property。这里直接按【绝对位置】分，绕开这两个字段。
+
+        ★ start_pos 传 L（不是 L-1）：
+            verify 的 K+1 个输入是 [ctx[-1], c0..c_{K-1}]，位置 [L-1 .. L+K-1]。
+            第 0 个位置 L-1 是已提交 token 的重算位，复用原有页（由原allocate_paged 覆盖），不新分配、不污染共享前缀；
+            后面 K 个位置 [L .. L+K-1] 才是本次要新开的临时页。
+        """
+        if count <= 0:
+            return torch.empty(0, dtype=torch.int32, device=self.device)
+
+        assert self.page_size == 1, (
+            f"spec 临时页目前只支持 page_size=1，实际={self.page_size}；"
+            "page_size>1 需按页对齐补齐区间"
+        )
+        end_pos = start_pos + count
+        assert 0 <= start_pos < end_pos <= self.page_table.shape[1], (
+            f"spec 页区间越界 [{start_pos}, {end_pos}) vs "
+            f"page_table 第二维 {self.page_table.shape[1]}"
+        )
+
+        # 关键：走 _allocate，页才真正从 free_slots 扣掉，check_integrity 才平
+        allocated = self._page_to_token(self._allocate(count))
+        self.page_table[req.table_idx, start_pos:end_pos] = allocated
+        return allocated
+
+    def register_spec_pages(
+        self, req: Req, start_pos: int, count: int, allocated: torch.Tensor
+    ) -> None:
+        """把本次临时页区间记在 CacheManager 上（不挂 req，避免 __slots__）。"""
+        if not isinstance(getattr(self, "spec_temp", None), dict):
+            self.spec_temp = {}
+        self.spec_temp[req.uid] = {
+            "start_pos": int(start_pos),
+            "end_pos": int(start_pos + count),
+            "allocated": allocated.detach().clone(),
+            "table_idx": int(req.table_idx),
+        }
+
+    def commit_spec_pages(self, req: Req, kv_commit_end: int) -> dict:
+        """按 accepted 边界拆账，必须在 cache_req(finished=True) 之前调用。
+
+            [start_pos, kv_commit_end)  保留 -> 成为正常 KV，请求结束时由 cache_req 统一回收
+            [kv_commit_end, end_pos)    释放 -> 立刻归还 free_slots
+
+          kv_commit_end = committed_len + accepted_len 正好就是 有效页边界：
+          bonus / 修正token是logits输出、没有KV，不占页，下一步当普通 decode 重算。
+        """
+        st = getattr(self, "spec_temp", {}).pop(req.uid, None)
+        if st is None:
+            return {"kept": 0, "released": 0, "reason": "no spec_temp"}
+
+        start, end = st["start_pos"], st["end_pos"]
+        cut = max(start, min(int(kv_commit_end), end))
+        keep = cut - start
+        release = end - cut
+
+        if release > 0:
+            # 只归还被拒段；accepted 段绝不能 free，否则和 cache_req 重复计数
+            self._free(st["allocated"][keep:])
+            #   抹成 -1：这些页已归还，留着旧页号会被下一轮 cache_req / allocate_paged
+            #   当成合法页再次 _free。写 -1 安全，因为：
+            #   1.attention 的 seq_len 到 kv_commit_end 为止，读不到这段；
+            #   2.cache_req 取 page_table[:req.cached_len]，cached_len << kv_commit_end，也不含这段；
+            #   3.下一轮 allocate_paged 会覆盖 [cached_len, device_len) 把它写回合法页。
+            self.page_table[st["table_idx"], cut:end] = -1
+
+        return {
+            "kept": keep,
+            "released": release,
+            "start": start,
+            "end": end,
+            "commit_end": int(kv_commit_end),
+        }
 
 def _write_page_table(
     page_table: torch.Tensor,

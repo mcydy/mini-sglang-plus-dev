@@ -83,15 +83,30 @@ class FlashAttentionBackend(BaseAttnBackend):
             softmax_scale=self.scale,
             version=self.version,
         )
+    
+    def prepare_metadata(self, batch: Batch, spec_info: dict | None = None) -> None:
+        """根据 batch 中的请求信息生成 FAMetadata。
 
-    def prepare_metadata(self, batch: Batch) -> None:
-        """根据 batch 中的请求信息生成 FAMetadata。"""
+        spec 新增 spec_info： 
+            仅VERIFY传入，None走原路径。
+            {uid: {"extend_len": K+1, "device_len": L+K, "cached_len": L-1}}
+            让FA把本req当成 部分缓存命中的增量 prefill ：
+            K+1个query对齐到KV末尾，causal=True 保证位置 i 只看 ≤ i。
+            不改 Req.extend_len，不改 batch.is_prefill。
+        """
         reqs = batch.padded_reqs
 
         padded_size = len(reqs)
-        seqlens_q = [req.extend_len for req in reqs]  # 本次新计算的 token 数
-        seqlens_k = [req.device_len for req in reqs]  # 缓存中的总长度
-        cached_lens = [req.cached_len for req in reqs]  # 命中的前缀长度
+        if spec_info is None:
+            seqlens_q   = [req.extend_len for req in reqs]   # 本次新计算的 token 数
+            seqlens_k   = [req.device_len for req in reqs]   # 缓存中的总长度
+            cached_lens = [req.cached_len for req in reqs]   # 命中的前缀长度
+        else:
+            # spec 新增
+            seqlens_q   = [int(spec_info[req.uid]["extend_len"]) for req in reqs]
+            seqlens_k   = [int(spec_info[req.uid]["device_len"]) for req in reqs]
+            cached_lens = [int(spec_info[req.uid]["cached_len"]) for req in reqs]
+
         max_seqlen_k = max(seqlens_k)
         max_seqlen_q = max(seqlens_q)
         CPU_KWARGS = {"device": "cpu", "dtype": torch.int32, "pin_memory": True}
@@ -102,17 +117,24 @@ class FlashAttentionBackend(BaseAttnBackend):
         cu_seqlens_k = torch.tensor([0] + seqlens_k, **CPU_KWARGS).cumsum_(dim=0)
         cu_seqlens_k = cu_seqlens_k.to(device, non_blocking=True)
 
-        if max_seqlen_q == 1:
+        if spec_info is not None:
+            # spec 新增： VERIFY强制走extend-prefill，不依赖 all(cached_lens==0)
+            cu_seqlens_q = torch.tensor([0] + seqlens_q, **CPU_KWARGS).cumsum_(dim=0)
+            cu_seqlens_q = cu_seqlens_q.to(device, non_blocking=True)
+        elif max_seqlen_q == 1:
             # decode 阶段：每个序列只算 1 个 token，cu_seqlens_q 就是 [0,1,2,...,bs]
             cu_seqlens_q = torch.arange(0, padded_size + 1, device=device, dtype=torch.int32)
-        elif all(l == 0 for l in cached_lens):  # prefill with no cache hit
+        elif all(l == 0 for l in cached_lens):
             # 纯 prefill 且无缓存命中：Q 与 K 长度一致
             cu_seqlens_q = cu_seqlens_k
-        else:  # normal extend prefill, with partial cache hit
+        else:
+            # normal extend prefill, with partial cache hit
             # 部分缓存命中的 extend prefill：Q 只包含新计算的 token
             cu_seqlens_q = torch.tensor([0] + seqlens_q, **CPU_KWARGS).cumsum_(dim=0)
             cu_seqlens_q = cu_seqlens_q.to(self.kvcache.device, non_blocking=True)
 
+        #   max_seqlen_k 现在是 L+K，
+        #   切片自动把 allocate_spec_pages 写入的 [L, L+K) 页带进 new_page_table
         page_table = get_global_ctx().page_table
         # NOTE: 全局页表按 page_size=1 组织，这里需要按实际页大小切片
         new_page_table = torch.stack(
