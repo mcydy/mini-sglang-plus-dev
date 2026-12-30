@@ -39,6 +39,9 @@ from .table import TableManager
 # spec 新增
 from minisgl.spec.proposer import NGramProposer, build_spec_inputs
 
+# l3 add
+from minisgl.offload.mooncake_l3 import attach_mooncake_l3
+
 if TYPE_CHECKING:
     from minisgl.engine import BatchSamplingArgs, ForwardOutput
 
@@ -103,11 +106,45 @@ class Scheduler(SchedulerIOMixin):
         self.prefill_budget = config.max_extend_tokens
         # self.config = config
 
-        # spec 新增
+        # spec 新增 ------------------------------------------------------------------------------
         from types import SimpleNamespace
-        self.spec_cfg = SimpleNamespace(enable=True, k=4, max_n=3, min_n=2, prepare_spec=True,)
+        self.spec_cfg = SimpleNamespace(
+            enable = False,              # 投机解码开关 True
+            k=4, max_n=3, min_n=2,
+            prepare_spec= False,
+            p16_spec_ready = False,      # 未适配offload
+        )
         self.host_ids = {}  # uid -> [input_ids + 已接受 token]
 
+        # l2 add --------------------------------------------------------------------------------
+        from minisgl.offload import create_offload_backend, make_kvcache_pool_page_view
+        self.offload_cfg = SimpleNamespace(
+            enable_l2_offload = True,         # l2开关
+            l2_backend        = "local_host", # 目前仅此一种实现
+            l2_host_ratio     = 2.0,          # host 容量 = L1 页数 × 2
+            l2_num_pages      = self.engine.num_pages,        #  不含 dummy page
+            l2_page_view_fn   = make_kvcache_pool_page_view(config.page_size),
+            enable_mooncake_l3 = False        # False 时逐行等价原路径, cache_manager中挂载mooncake_l3
+        )
+
+        # CacheManager 构造时拿不到 KV 池；这里可以得到engine和cfg
+        self.cache_manager._cfg = self.offload_cfg
+        self.cache_manager.kv_buffer = self.engine.kv_cache
+        self.cache_manager.offload = create_offload_backend(
+            self.offload_cfg,
+            kv_buffer=self.cache_manager.kv_buffer,
+            page_size=config.page_size,
+        )
+        if self.offload_cfg.enable_l2_offload:
+            logger.warning_rank0(
+                f"[OFFLOAD][CFG] 后端={self.offload_cfg.l2_backend} "
+                f"页token大小={config.page_size} 容量倍率ratio={self.offload_cfg.l2_host_ratio} "
+                f"写策略=write_back sync=True "
+                f"初始统计={self.cache_manager.offload_stats()}"
+            )
+
+        # l3 add --------------------------------------------------------------------------------
+        attach_mooncake_l3(self.cache_manager, config, enabled=self.offload_cfg.enable_mooncake_l3)
 
         # Initialize the I/O mixin
         super().__init__(config, self.engine.tp_cpu_group)
@@ -116,6 +153,11 @@ class Scheduler(SchedulerIOMixin):
         """Called when the scheduler is idle to perform background tasks."""
         logger.info_rank0("Scheduler is idle, waiting for new reqs...")
         self.cache_manager.check_integrity()
+        # l2 add
+        st = self.cache_manager.offload_stats()
+        if st.get("enabled"):
+            logger.warning_rank0(f"[OFFLOAD][STATS] {st}")
+        # l2 end
 
     def overlap_loop(self, last_data: ForwardData | None) -> ForwardData | None:
         """
@@ -143,7 +185,7 @@ class Scheduler(SchedulerIOMixin):
             with self.engine_stream_ctx:  # run the batch in the engine's stream
                 self.engine.stream.wait_stream(self.stream)
                 ongoing_data = (forward_input, self._forward(forward_input))
-                logger.debug(f"提交一次前向，输出 {ongoing_data} forward_input {forward_input}")
+                logger.debug(f"提交一次前向，输出 {ongoing_data} ")
 
         self._process_last_data(last_data) # 这里是真正阻塞点，等待上一轮完成token生成
         logger.debug(f"前向输出 {last_data}")
@@ -181,6 +223,10 @@ class Scheduler(SchedulerIOMixin):
         torch.cuda.synchronize(self.device)
         self.sync_all_ranks()
         self.engine.shutdown()
+        # l3 add
+        # self.cache_manager.mooncake_l3.close()   # 会崩
+        l3 = getattr(self.cache_manager, "mooncake_l3", None); l3.close() if l3 is not None else None
+        # l3 end
 
     # spec 新增
     def _process_last_data(self, last_data: ForwardData | None) -> None:
@@ -246,7 +292,7 @@ class Scheduler(SchedulerIOMixin):
 
         self.finished_reqs = new_finished_reqs
         self.send_result(reply)
-        logger.warning_rank0(
+        logger.debug(
             f"[SPEC][OUT] uid={req.uid} "
             f"fwd_emitted={[int(x) for x in emitted]} "
             f"reply_tokens={[m.next_token for m in reply if m.uid == req.uid]} "
@@ -329,7 +375,7 @@ class Scheduler(SchedulerIOMixin):
         # ════════════════════════════════════════════════════════════════
         if not use_spec:
             self.engine.graph_runner.pad_batch(batch) # reqs数量不够，虚拟request填充
-            self.cache_manager.allocate_paged(batch.reqs) # 分配KV Cache 物理页，minisglang一个page页存一个token
+            self.cache_manager.allocate_paged(batch.reqs) # 分配KV Cache 物理页
             logger.debug(f"batch开始位置编码")
             batch.positions = _make_positions(batch, self.device) # 计算下一个token的绝对位置
             input_mapping = _make_input_tuple(batch, self.device) # 这一轮的输入token应该从哪里取
@@ -419,7 +465,7 @@ class Scheduler(SchedulerIOMixin):
     def _maybe_attach_spec(self, batch: Batch | None) -> Batch | None:
         """投机解码决策层
         """
-        PROOF = True   #日志开关，先都开着
+        PROOF = False   #日志开关，先都开着
 
         def _proof(msg: str) -> None:
             if PROOF:
@@ -465,6 +511,16 @@ class Scheduler(SchedulerIOMixin):
             _put(req, "spec_candidates", None)
             self.spec_meta.pop(req.uid, None)
 
+        # l2 add
+        # P>1 且 spec 页对齐未适配,安全退化，别崩
+        if self.cache_manager.page_size > 1 and not bool(getattr(cfg, "p16_spec_ready", False)):
+            _proof(f"step={step} GATE BLOCKED -> P>1 且 spec 页对齐未适配")
+            for req in batch.reqs:
+                _clear(req)
+            self.spec_meta.clear()
+            self.spec_batch_verify = False
+            return batch
+        # l2 end
         reasons = []
         if not enable:
             reasons.append("spec_cfg.enable=False(未配置,当前等价于原路径)")

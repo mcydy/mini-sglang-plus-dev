@@ -162,6 +162,7 @@ class RadixPrefixCache(BasePrefixCache):
         self.protected_size = 0  # 被引用保护的 token 数
         self.root_node = RadixTreeNode(self.key_fn)
         self.root_node.ref_count = 1  # 根节点始终受保护，不会被驱逐
+        self.last_evicted_nodes: list[RadixTreeNode] = []      # l2 add
 
     def lock_handle(self, handle: BaseCacheHandle, unlock: bool = False) -> None:
         """锁定/解锁句柄：沿父链更新每个节点的引用计数与容量统计。
@@ -219,6 +220,7 @@ class RadixPrefixCache(BasePrefixCache):
         """
         if size == 0:
             return self.empty_tensor
+        self.last_evicted_nodes = [] # l2 add
         assert (
             size <= self.evictable_size
         ), f"Cannot evict {size}, only {self.evictable_size} is evictable"
@@ -236,6 +238,7 @@ class RadixPrefixCache(BasePrefixCache):
             assert node.ref_count == 0 and node.is_leaf() and not node.is_root()
             evicted_size += node.length
             evicted_indices.append(node.value)
+            self.last_evicted_nodes.append(node) # l2 add
             self.evictable_size -= node.length
             parent = node.parent
             del parent.children[self.key_fn(node._key)]  # 从父节点移除该子节点
