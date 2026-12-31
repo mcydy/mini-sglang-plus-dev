@@ -15,6 +15,7 @@ class BatchSamplingArgs:
     temperatures: torch.Tensor | None
     top_k: torch.Tensor | None = None
     top_p: torch.Tensor | float | None = None
+    token_bitmask: torch.Tensor | None = None  # structured add
 
 
 def make_device_tensor(data: List, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
@@ -121,6 +122,11 @@ class Sampler:
     @nvtx_annotate("Sampler")
     def sample(self, logits: torch.Tensor, args: BatchSamplingArgs) -> torch.Tensor:
         with torch.cuda.nvtx.range("Sampler"):
+            # structured add
+            if args.token_bitmask is not None:
+                from minisgl.scheduler.structured import apply_token_bitmask
+                logits = apply_token_bitmask(logits, args.token_bitmask)
+            # # structured end
             if args.temperatures is None:  # greedy sampling
                 return torch.argmax(logits, dim=-1)
             return sample_impl(logits.float(), args.temperatures, args.top_k, args.top_p)

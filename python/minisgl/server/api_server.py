@@ -87,6 +87,7 @@ class OpenAICompletionRequest(BaseModel):
     frequency_penalty: float = 0.0
 
     ignore_eos: bool = False
+    response_format: dict | None = None # structured add
 
 
 class ModelCard(BaseModel):
@@ -307,6 +308,7 @@ async def v1_completions(req: OpenAICompletionRequest, request: Request):
                 temperature=req.temperature,
                 top_k=req.top_k,
                 top_p=req.top_p,
+                response_format=req.response_format, # structured add
             ),
         )
     )

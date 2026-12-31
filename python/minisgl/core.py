@@ -42,6 +42,7 @@ class SamplingParams:
     top_p: float = 1.0
     ignore_eos: bool = False
     max_tokens: int = 1024
+    response_format: dict | None = None # structured add
 
     @property
     def is_greedy(self) -> bool:

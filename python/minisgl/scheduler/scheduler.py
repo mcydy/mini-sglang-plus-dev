@@ -42,6 +42,9 @@ from minisgl.spec.proposer import NGramProposer, build_spec_inputs
 # l3 add
 from minisgl.offload.mooncake_l3 import attach_mooncake_l3
 
+# structured add
+from .structured import attach_structured
+
 if TYPE_CHECKING:
     from minisgl.engine import BatchSamplingArgs, ForwardOutput
 
@@ -146,6 +149,9 @@ class Scheduler(SchedulerIOMixin):
         # l3 add --------------------------------------------------------------------------------
         attach_mooncake_l3(self.cache_manager, config, enabled=self.offload_cfg.enable_mooncake_l3)
 
+        # structured add-------------------------------------------------------------------------
+        self.structured = attach_structured(self)
+
         # Initialize the I/O mixin
         super().__init__(config, self.engine.tp_cpu_group)
 
@@ -177,6 +183,12 @@ class Scheduler(SchedulerIOMixin):
         )
         for msg in self.receive_msg(blocking=blocking):
             self._process_one_msg(msg)
+
+        # structured add 局部退化，让mask不错位
+        if self.structured.has_active() and last_data is not None:
+            self._process_last_data(last_data)
+            last_data = None
+        # structured end
 
         logger.debug(f"执行下一批batch-------------------------------------------------------")
         forward_input = self._schedule_next_batch()
@@ -228,6 +240,10 @@ class Scheduler(SchedulerIOMixin):
         l3 = getattr(self.cache_manager, "mooncake_l3", None); l3.close() if l3 is not None else None
         # l3 end
 
+        # structured add
+        if getattr(self, "structured", None) is not None:
+            self.structured.close()
+
     # spec 新增
     def _process_last_data(self, last_data: ForwardData | None) -> None:
         """处理上一批前向的结果：追加 token、判断完成、释放资源、发送 detokenize 消息。"""
@@ -258,12 +274,14 @@ class Scheduler(SchedulerIOMixin):
                 next_token = next_tokens_cpu[i]
                 req.append_host(next_token.unsqueeze(0))
                 next_token = int(next_token.item())
+                self.structured.accept(req.uid, next_token) # structured add
                 # spec 新增
                 self.host_ids.setdefault(req.uid, []).append(next_token)
                 # end
                 finished = not req.can_decode
                 if not req.sampling_params.ignore_eos:
                     finished |= next_token == self.eos_token_id
+                finished |= self.structured.is_terminated(req.uid) # structured add
                 reply.append(DetokenizeMsg(uid=req.uid, next_token=next_token, finished=finished))
 
                 # spec 新增
@@ -283,6 +301,7 @@ class Scheduler(SchedulerIOMixin):
 
                 # NOTE: overlap scheduling may make the request freed twice, skip second free
                 if finished and req not in self.finished_reqs:
+                    self.structured.drop(req.uid)  # structured add
                     self.decode_manager.remove_req(req)
                     self._free_req_resources(req)
                     self.host_ids.pop(req.uid, None) # spec add
@@ -382,9 +401,12 @@ class Scheduler(SchedulerIOMixin):
             write_mapping = _make_write_tuple(batch, self.device) # 这一轮的输出token应该写到哪里
             batch.out_loc = self.engine.page_table[input_mapping] # 这一轮的kv cache写到物理显存的哪个地址
             self.engine.attn_backend.prepare_metadata(batch) # 打包成fa、fi需要的格式
+            sample_args = self.engine.sampler.prepare(batch) # structured add
+            sample_args.token_bitmask = self.structured.fill(batch)
             return ForwardInput(                             # 打包返回
                 batch=batch,
-                sample_args=self.engine.sampler.prepare(batch),
+                sample_args=sample_args,
+                # sample_args=self.engine.sampler.prepare(batch),
                 input_tuple=input_mapping,
                 write_tuple=write_mapping,
             )
